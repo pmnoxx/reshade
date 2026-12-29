@@ -4,18 +4,24 @@ on:
   push:
     branches:
       - main
+      - async-effects-6.9.1
   pull_request:
     branches:
       - main
 
 permissions: {}
 
+# A newer push replaces a build still running, so that an older one cannot overwrite its release
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-latest
 
     permissions:
-      contents: read
+      contents: write # To publish the release
 
     steps:
       - name: Checkout
@@ -24,6 +30,9 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           submodules: true
+
+      - name: Fetch ReShade version tags # Forks do not get new tags, but the version number is read from them
+        run: git fetch https://github.com/crosire/reshade "refs/tags/v*:refs/tags/v*"
 
       - name: Set up Python
         uses: actions/setup-python@v6
@@ -62,3 +71,17 @@ jobs:
         with:
           name: ReShade Setup
           path: './bin/AnyCPU/Release/ReShade Setup.exe'
+
+      - name: Publish release
+        if: github.event_name == 'push' && github.ref_name == 'async-effects-6.9.1'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v6.9.1-async-effects # Has to start with the ReShade version, since 'update_version.ps1' reads it from the closest tag
+        run: |
+          git tag -f "$TAG"
+          git push -f "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG"
+          notes="Unofficial ReShade build of branch $GITHUB_REF_NAME, commit $GITHUB_SHA. Replaced on every push."
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --verify-tag --prerelease --title "ReShade $TAG" --notes "$notes"
+          gh release upload "$TAG" --clobber bin/Win32/Release/ReShade32.dll bin/x64/Release/ReShade64.dll "bin/AnyCPU/Release/ReShade Setup.exe"
+          gh release edit "$TAG" --notes "$notes"
