@@ -81,7 +81,7 @@ jobs:
         run: |
           git tag -f "$TAG"
           git push -f "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY" "refs/tags/$TAG"
-          notes="Unofficial ReShade build of branch $GITHUB_REF_NAME, commit $GITHUB_SHA. Replaced on every push."
+          notes="Unofficial ReShade 6.9.1 build, based on https://github.com/MohannedElfatih/reshade/tree/d3d12-async-6.9.0 (D3D12 async pipeline compile by Mohanned Elfatih), rebased onto ReShade v6.9.1, with effects compiled in the background. Built from branch $GITHUB_REF_NAME, commit $GITHUB_SHA. Replaced on every push."
           gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --verify-tag --prerelease --title "ReShade $TAG" --notes "$notes"
           gh release upload "$TAG" --clobber bin/Win32/Release/ReShade32.dll bin/x64/Release/ReShade64.dll "bin/AnyCPU/Release/ReShade Setup.exe"
           gh release edit "$TAG" --notes "$notes"
