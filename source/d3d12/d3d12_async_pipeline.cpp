@@ -37,7 +37,7 @@
 //   ComputeShaderBytecodeThreshold=0	Compile compute shaders at or below this size in KiB synchronously; set to 0 (default) to use the default of 10 KiB; only applies when SafeMode=1. Measures actual DXIL/SHEX code size (excluding debug/reflection metadata) and respects SFI0/STAT.
 //   SafeMode=1				Set to 1 to create rare geometry-producing PSOs (geometry/tessellation/stream-output/mesh) synchronously and enable ComputeShaderBytecodeThreshold logic.
 //   WaitForCachedBlob=1	Wait for the real PSO before returning cached pipeline data (Should always be on, but can be disabled for testing).
-//   CompileWorkerPercent=0	Percentage of hardware threads used for background PSO compilation (1-100); set to 0 (default) to use automatic 10%.
+//   CompileWorkerPercent=0	Percentage of hardware threads used for background PSO compilation (1-100); set to 0 (default) to use automatic 15%.
 
 
 // e.g:
@@ -120,7 +120,7 @@ static constexpr bool allow_addons_to_modify_fallback_pipelines = false;
 static constexpr bool defer_async_pipeline_library_stores = true;
 static constexpr bool async_graphics_fallback_enabled = true;
 static constexpr bool async_compute_fallback_enabled = true;
-static constexpr unsigned int default_async_pipeline_compile_worker_thread_percentage = 10;
+static constexpr unsigned int default_async_pipeline_compile_worker_thread_percentage = 15;
 static unsigned int async_pipeline_compile_worker_thread_percentage = default_async_pipeline_compile_worker_thread_percentage;
 static constexpr uint64_t async_pipeline_queue_operation_warning_threshold_us = 10'000;
 static constexpr uint64_t async_pipeline_log_interval = 512;
