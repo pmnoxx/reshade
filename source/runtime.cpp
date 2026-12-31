@@ -1714,8 +1714,7 @@ static void compile_effect_permutation(const reshade::effect_compile_inputs &inp
 	}
 }
 
-// Process-wide pool that compiles effects in the background and keeps recent results in memory,
-// so a resize or a runtime re-creation never waits for a compile and switching back to an earlier size is instant
+// Process-wide pool that compiles effects in the background, so a resize or a runtime re-creation never waits for a compile
 class effect_compile_service
 {
 public:
@@ -1726,34 +1725,28 @@ public:
 		return *s_instance;
 	}
 
-	std::shared_ptr<const reshade::effect_compile_result> find(size_t key)
-	{
-		const std::lock_guard<std::mutex> lock(_mutex);
-		const auto it = _results.find(key);
-		return it != _results.end() ? it->second : nullptr;
-	}
-
 	// Returns the job compiling these inputs, joining one already in flight
 	std::shared_ptr<reshade::effect_compile_job> schedule(size_t key, reshade::effect_compile_inputs &&inputs)
 	{
 		std::unique_lock<std::mutex> lock(_mutex);
 
 		if (const auto it = _in_flight.find(key); it != _in_flight.end())
-			return it->second;
+			if (std::shared_ptr<reshade::effect_compile_job> job = it->second.lock())
+				return job;
 
 		const auto job = std::make_shared<reshade::effect_compile_job>();
 		job->key = key;
 		job->inputs = std::move(inputs);
 
-		_in_flight.emplace(key, job);
-		_queue.push_back(job);
+		_in_flight[key] = job;
+		_queue.emplace_back(key, job);
 
 		size_t max_threads = std::max(std::thread::hardware_concurrency(), 2u) - 1;
 #ifndef _WIN64
 		// Limit number of threads in 32-bit due to the limited about of address space being available there and compilation being memory hungry
 		max_threads = std::min(max_threads, static_cast<size_t>(4));
 #endif
-		if (_num_threads < max_threads && _num_threads < _in_flight.size())
+		if (_num_threads < max_threads)
 		{
 			_num_threads++;
 			lock.unlock();
@@ -1777,24 +1770,6 @@ public:
 		return job;
 	}
 
-	std::shared_ptr<const reshade::effect_compile_result> compile(size_t key, const reshade::effect_compile_inputs &inputs)
-	{
-		const auto result = std::make_shared<reshade::effect_compile_result>();
-		compile_effect_permutation(inputs, *result);
-
-		const std::lock_guard<std::mutex> lock(_mutex);
-		store(key, inputs, result);
-		return result;
-	}
-
-	void clear()
-	{
-		const std::lock_guard<std::mutex> lock(_mutex);
-		_results.clear();
-		_result_order.clear();
-		_result_bytes = 0;
-	}
-
 private:
 	static DWORD WINAPI worker_thread(LPVOID module)
 	{
@@ -1815,8 +1790,16 @@ private:
 					_num_threads--;
 					return;
 				}
-				job = std::move(_queue.front());
+				const size_t key = _queue.front().first;
+				job = _queue.front().second.lock();
 				_queue.pop_front();
+				if (job == nullptr)
+				{
+					// Nobody waits for this effect anymore, for example because the size changed again
+					if (const auto it = _in_flight.find(key); it != _in_flight.end() && it->second.expired())
+						_in_flight.erase(it);
+					continue;
+				}
 			}
 
 			const auto result = std::make_shared<reshade::effect_compile_result>();
@@ -1824,7 +1807,6 @@ private:
 
 			{
 				const std::lock_guard<std::mutex> lock(_mutex);
-				store(job->key, job->inputs, result);
 				_in_flight.erase(job->key);
 				job->result = result;
 			}
@@ -1833,47 +1815,10 @@ private:
 		}
 	}
 
-	void store(size_t key, const reshade::effect_compile_inputs &inputs, const std::shared_ptr<const reshade::effect_compile_result> &result)
-	{
-		// Always retry failed compiles, since the cause may be something the hash does not see (e.g. a missing include file)
-		if (!result->compiled || inputs.cache_path.empty())
-			return;
-
-		// Estimate size from the code and binaries (module is counted as the code size again)
-		size_t size = 2 * result->generated_code.size() + 4096;
-		for (const auto &[name, data] : result->cso)
-			size += data.size();
-		for (const auto &[name, data] : result->assembly)
-			size += data.size();
-
-		if (const auto it = _results.find(key); it != _results.end())
-			it->second = result; // Keep the old size accounting, the entry is evicted eventually anyway
-		else
-		{
-			_results.emplace(key, result);
-			_result_order.emplace_back(key, size);
-			_result_bytes += size;
-		}
-
-#ifndef _WIN64
-		constexpr size_t budget = 64 * 1024 * 1024;
-#else
-		constexpr size_t budget = 512 * 1024 * 1024;
-#endif
-		while (_result_bytes > budget && _result_order.size() > 1)
-		{
-			_results.erase(_result_order.front().first);
-			_result_bytes -= _result_order.front().second;
-			_result_order.pop_front();
-		}
-	}
-
 	std::mutex _mutex;
-	std::deque<std::shared_ptr<reshade::effect_compile_job>> _queue;
-	std::unordered_map<size_t, std::shared_ptr<reshade::effect_compile_job>> _in_flight;
-	std::unordered_map<size_t, std::shared_ptr<const reshade::effect_compile_result>> _results;
-	std::deque<std::pair<size_t, size_t>> _result_order; // Insertion order with estimated size, for eviction
-	size_t _result_bytes = 0;
+	// Jobs are owned by the runtime waiting for them and the thread compiling them, so queued ones expire when no longer needed
+	std::deque<std::pair<size_t, std::weak_ptr<reshade::effect_compile_job>>> _queue;
+	std::unordered_map<size_t, std::weak_ptr<reshade::effect_compile_job>> _in_flight;
 	size_t _num_threads = 0;
 };
 
@@ -2070,23 +2015,17 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 		";permutation=" + (permutation_index != 0 ? '1' : '0') +
 		";compute=" + (inputs.compute_shaders ? '1' : '0'));
 
-	effect_compile_service &service = effect_compile_service::instance();
-
-	// A required preprocessor run means files may have changed in ways the hash does not see, so do not reuse a result then
-	std::shared_ptr<const effect_compile_result> result = preprocess_required || _no_effect_cache ? nullptr : service.find(key);
-	if (result == nullptr)
+	if (allow_async)
 	{
-		if (allow_async)
-		{
-			const std::lock_guard<std::mutex> lock(_pending_compiles_mutex);
-			_pending_compiles.push_back({ effect_index, permutation_index, service.schedule(key, std::move(inputs)), time_load_started });
-			return false; // Finished in 'update_effects' once the job is done, '_reload_remaining_effects' is reduced then
-		}
-
-		result = service.compile(key, inputs);
+		const std::lock_guard<std::mutex> lock(_pending_compiles_mutex);
+		_pending_compiles.push_back({ effect_index, permutation_index, effect_compile_service::instance().schedule(key, std::move(inputs)), time_load_started });
+		return false; // Finished in 'update_effects' once the job is done, '_reload_remaining_effects' is reduced then
 	}
 
-	return finish_load_effect(effect_index, permutation_index, preset, result.get(), time_load_started);
+	effect_compile_result result;
+	compile_effect_permutation(inputs, result);
+
+	return finish_load_effect(effect_index, permutation_index, preset, &result, time_load_started);
 }
 bool reshade::runtime::finish_load_effect(size_t effect_index, size_t permutation_index, const ini_file &preset, const effect_compile_result *result, std::chrono::high_resolution_clock::time_point time_load_started)
 {
@@ -3797,7 +3736,7 @@ void reshade::runtime::destroy_effects()
 			thread.join();
 	_worker_threads.clear();
 
-	// Compile jobs keep running and fill the compile cache, but their results no longer belong to an effect
+	// Compiles already running finish and end up in the effect cache, those still queued are skipped
 	{
 		const std::lock_guard<std::mutex> lock(_pending_compiles_mutex);
 		_pending_compiles.clear();
@@ -3834,8 +3773,6 @@ void reshade::runtime::destroy_effects()
 
 void reshade::runtime::clear_effect_cache()
 {
-	effect_compile_service::instance().clear();
-
 	std::error_code ec;
 
 	// Find all cached effect files and delete them
