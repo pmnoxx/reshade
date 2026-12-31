@@ -348,6 +348,7 @@ namespace reshade
 			size_t permutation_index;
 			std::shared_ptr<effect_compile_job> job;
 			std::chrono::high_resolution_clock::time_point time_load_started;
+			bool background; // Not enabled in the preset, so nothing waits for it and it stays marked as skipped until all of these are done
 		};
 		std::mutex _pending_compiles_mutex;
 		std::vector<pending_effect_compile> _pending_compiles;

@@ -1347,6 +1347,20 @@ void reshade::runtime::save_current_preset(ini_file &preset) const
 			preset.remove_key({}, "Key" + unique_name);
 	}
 
+	// Keep the place of techniques in effects that are not loaded (yet)
+	std::vector<std::string> previous_sorting;
+	preset.get({}, "TechniqueSorting", previous_sorting);
+	size_t insert_index = 0;
+	for (const std::string &technique_name : previous_sorting)
+	{
+		if (const auto it = std::find(sorted_technique_list.cbegin(), sorted_technique_list.cend(), technique_name); it != sorted_technique_list.cend())
+			insert_index = std::distance(sorted_technique_list.cbegin(), it) + 1;
+		else if (const size_t at_pos = technique_name.find('@'); at_pos != std::string::npos &&
+			std::any_of(_effects.cbegin(), _effects.cend(),
+				[effect_name = technique_name.substr(at_pos + 1)](const effect &effect) { return effect.skipped && effect.source_file.filename().u8string() == effect_name; }))
+			sorted_technique_list.insert(sorted_technique_list.begin() + insert_index++, technique_name);
+	}
+
 	if (preset.has({}, "TechniqueSorting") || !std::equal(technique_list.cbegin(), technique_list.cend(), sorted_technique_list.cbegin()))
 		preset.set({}, "TechniqueSorting", std::move(sorted_technique_list));
 
@@ -1726,7 +1740,7 @@ public:
 	}
 
 	// Returns the job compiling these inputs, joining one already in flight
-	std::shared_ptr<reshade::effect_compile_job> schedule(size_t key, reshade::effect_compile_inputs &&inputs)
+	std::shared_ptr<reshade::effect_compile_job> schedule(size_t key, reshade::effect_compile_inputs &&inputs, bool background)
 	{
 		std::unique_lock<std::mutex> lock(_mutex);
 
@@ -1739,7 +1753,10 @@ public:
 		job->inputs = std::move(inputs);
 
 		_in_flight[key] = job;
-		_queue.emplace_back(key, job);
+		if (background)
+			_queue.emplace_back(key, job);
+		else
+			_queue.emplace_front(key, job);
 
 		size_t max_threads = std::max(std::thread::hardware_concurrency(), 2u) - 1;
 #ifndef _WIN64
@@ -1757,7 +1774,12 @@ public:
 
 			if (const HANDLE thread = CreateThread(nullptr, 0, &worker_thread, module, 0, nullptr))
 			{
+#ifndef _WIN64
+				lock.lock();
+				_threads.push_back(thread);
+#else
 				CloseHandle(thread);
+#endif
 			}
 			else
 			{
@@ -1770,6 +1792,22 @@ public:
 		return job;
 	}
 
+#ifndef _WIN64
+	void wait_for_threads()
+	{
+		std::unique_lock<std::mutex> lock(_mutex);
+		const std::vector<HANDLE> threads = std::exchange(_threads, {});
+		lock.unlock();
+
+		// Wait on the threads themselves, since they may have been terminated already when the process is exiting
+		for (const HANDLE thread : threads)
+		{
+			WaitForSingleObject(thread, INFINITE);
+			CloseHandle(thread);
+		}
+	}
+#endif
+
 private:
 	static DWORD WINAPI worker_thread(LPVOID module)
 	{
@@ -1777,7 +1815,7 @@ private:
 		FreeLibraryAndExitThread(static_cast<HMODULE>(module), 0);
 	}
 
-	// Runs jobs until the queue is empty
+	// Runs jobs until there are none left that can be started
 	void work()
 	{
 		for (;;)
@@ -1785,20 +1823,30 @@ private:
 			std::shared_ptr<reshade::effect_compile_job> job;
 			{
 				const std::lock_guard<std::mutex> lock(_mutex);
-				if (_queue.empty())
+				for (auto queue_it = _queue.begin(); queue_it != _queue.end();)
+				{
+					job = queue_it->second.lock();
+					if (job == nullptr)
+					{
+						// Nobody waits for this effect anymore, for example because the size changed again
+						if (const auto it = _in_flight.find(queue_it->first); it != _in_flight.end() && it->second.expired())
+							_in_flight.erase(it);
+						queue_it = _queue.erase(queue_it);
+						continue;
+					}
+					// Never compile the same effect multiple times at once, since that can need a lot of memory (the thread that is compiling it will continue with this one)
+					if (_compiling.insert(job->inputs.source_file).second)
+					{
+						_queue.erase(queue_it);
+						break;
+					}
+					job.reset();
+					++queue_it;
+				}
+				if (job == nullptr)
 				{
 					_num_threads--;
 					return;
-				}
-				const size_t key = _queue.front().first;
-				job = _queue.front().second.lock();
-				_queue.pop_front();
-				if (job == nullptr)
-				{
-					// Nobody waits for this effect anymore, for example because the size changed again
-					if (const auto it = _in_flight.find(key); it != _in_flight.end() && it->second.expired())
-						_in_flight.erase(it);
-					continue;
 				}
 			}
 
@@ -1808,6 +1856,7 @@ private:
 			{
 				const std::lock_guard<std::mutex> lock(_mutex);
 				_in_flight.erase(job->key);
+				_compiling.erase(job->inputs.source_file);
 				job->result = result;
 			}
 
@@ -1819,7 +1868,11 @@ private:
 	// Jobs are owned by the runtime waiting for them and the thread compiling them, so queued ones expire when no longer needed
 	std::deque<std::pair<size_t, std::weak_ptr<reshade::effect_compile_job>>> _queue;
 	std::unordered_map<size_t, std::weak_ptr<reshade::effect_compile_job>> _in_flight;
+	std::set<std::filesystem::path> _compiling;
 	size_t _num_threads = 0;
+#ifndef _WIN64
+	std::vector<HANDLE> _threads;
+#endif
 };
 
 bool reshade::runtime::load_effect(const std::filesystem::path &source_file, const ini_file &preset, size_t effect_index, size_t permutation_index, bool force_load, bool preprocess_required, bool allow_async)
@@ -1937,7 +1990,7 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 		effect.permutations.resize(1);
 	}
 
-	if (_effect_load_skipping && !force_load)
+	if ((_effect_load_skipping || allow_async) && !force_load)
 	{
 		if (std::vector<std::string> techniques;
 			preset.get({}, "Techniques", techniques) && !techniques.empty())
@@ -1948,7 +2001,7 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 					return at_pos == 0 || technique.find(effect_name, at_pos) == at_pos;
 				}) == techniques.cend();
 
-			if (effect.skipped)
+			if (effect.skipped && _effect_load_skipping)
 			{
 				if (_reload_remaining_effects != std::numeric_limits<size_t>::max())
 					_reload_remaining_effects--;
@@ -2018,7 +2071,9 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 	if (allow_async)
 	{
 		const std::lock_guard<std::mutex> lock(_pending_compiles_mutex);
-		_pending_compiles.push_back({ effect_index, permutation_index, effect_compile_service::instance().schedule(key, std::move(inputs)), time_load_started });
+		_pending_compiles.push_back({ effect_index, permutation_index, effect_compile_service::instance().schedule(key, std::move(inputs), effect.skipped), time_load_started, effect.skipped });
+		if (effect.skipped && _reload_remaining_effects != std::numeric_limits<size_t>::max())
+			_reload_remaining_effects--;
 		return false; // Finished in 'update_effects' once the job is done, '_reload_remaining_effects' is reduced then
 	}
 
@@ -3741,6 +3796,10 @@ void reshade::runtime::destroy_effects()
 		const std::lock_guard<std::mutex> lock(_pending_compiles_mutex);
 		_pending_compiles.clear();
 	}
+#ifndef _WIN64
+	// Wait for those running in 32-bit, since the address space they use may be needed by the application to create its new resources
+	effect_compile_service::instance().wait_for_threads();
+#endif
 
 #if RESHADE_GUI
 	_effect_filter[0] = '\0';
@@ -3870,18 +3929,29 @@ void reshade::runtime::update_effects()
 
 	// Finish loading the effects whose background compile jobs are done
 	std::vector<pending_effect_compile> finished_compiles;
+	bool finish_background = false;
 	{
 		const std::lock_guard<std::mutex> lock(_pending_compiles_mutex);
+		// Effects that are not enabled are all added at once, since the preset has to be applied again afterwards (which must not discard unsaved changes)
+		finish_background = !_pending_compiles.empty() && !is_loading() && !_is_in_preset_transition && !_preset_is_modified &&
+			std::all_of(_pending_compiles.begin(), _pending_compiles.end(),
+				[](const pending_effect_compile &pending) { return pending.job->done.load(std::memory_order_acquire); });
 		const auto done_begin = std::partition(_pending_compiles.begin(), _pending_compiles.end(),
-			[](const pending_effect_compile &pending) { return !pending.job->done.load(std::memory_order_acquire); });
+			[finish_background](const pending_effect_compile &pending) { return (pending.background && !finish_background) || !pending.job->done.load(std::memory_order_acquire); });
 		std::move(done_begin, _pending_compiles.end(), std::back_inserter(finished_compiles));
 		_pending_compiles.erase(done_begin, _pending_compiles.end());
 	}
 	if (!finished_compiles.empty())
 	{
+		if (finish_background)
+			_reload_remaining_effects = finished_compiles.size();
+
 		const ini_file &preset = ini_file::load_cache(_current_preset_path);
 		for (const pending_effect_compile &pending : finished_compiles)
+		{
+			_effects[pending.effect_index].skipped = false;
 			finish_load_effect(pending.effect_index, pending.permutation_index, preset, pending.job->result.get(), pending.time_load_started);
+		}
 	}
 
 	if (!is_loading() && !_is_in_preset_transition && !_reload_required_effects.empty())
@@ -3949,6 +4019,12 @@ void reshade::runtime::update_effects()
 
 		_last_reload_time = std::chrono::high_resolution_clock::now();
 		_reload_remaining_effects = std::numeric_limits<size_t>::max();
+
+#if RESHADE_ADDON
+		// Handles add-ons got before are no longer valid after more effects were added
+		if (finish_background && _reload_create_queue.empty())
+			invoke_addon_event<addon_event::reshade_reloaded_effects>(this);
+#endif
 
 #if RESHADE_GUI
 		// Update all code editors after a reload
